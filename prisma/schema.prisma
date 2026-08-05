@@ -1,0 +1,477 @@
+// OfficePilot — database schema
+//
+// Sold as a $50 one-time lifetime licence with a 7-day metered trial and a
+// 30-day money-back guarantee. Almost every unusual decision below exists
+// because of that pricing: revenue is a point, serving cost is a line, and the
+// only thing keeping them apart is metering that cannot be bypassed.
+//
+// Four principles this schema encodes, from the engineering review:
+//
+//   1. Every business-critical limit is ENFORCED, not estimated. Cost ceilings
+//      and concurrency are decided by conditional writes, never by application
+//      memory (which is per-instance on serverless and therefore fiction).
+//   2. Business-critical operations are ATOMIC. Payment, licensing, refunds,
+//      ownership transfer, and deletion either fully happen or fully do not.
+//   3. Customer data is RECOVERABLE. Soft deletes with a retention window, the
+//      previous version of any overwritten document, and a read-only grace
+//      period after refund so nobody loses work they paid for.
+//   4. Cost is metered in MICROS. A cheap-model document costs ~14,000 micros
+//      ($0.014). Stored as cents that rounds to 1 — a ~29% undercount that lets
+//      users blow through the ceiling by ~40%. Cents cannot represent the unit
+//      this business runs on.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Prisma 7 removed `url` from the datasource block. The connection string lives
+// in prisma.config.ts for CLI commands and reaches PrismaClient through a driver
+// adapter at runtime. Same arrangement as LeadPilot.
+datasource db {
+  provider = "postgresql"
+}
+
+// ===========================================================================
+// Authentication (Auth.js v5 — Prisma adapter contract)
+//
+// Google is the only provider at launch. Field names are fixed by
+// @auth/prisma-adapter; do not rename them. There is no passwordHash because
+// there is no credentials provider.
+// ===========================================================================
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String    @unique
+  emailVerified DateTime?
+  image         String?
+
+  accounts   Account[]
+  sessions   Session[]
+  workspaces Workspace[] @relation("UserWorkspaces")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("users")
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+  @@map("accounts")
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+  @@map("verification_tokens")
+}
+
+// ===========================================================================
+// Workspace — the product
+//
+// The workspace is the moat. The generator is a commodity: a customer can get
+// competent prose from a free chatbot. What they cannot get is a tool that
+// already knows their services, their rates, their terms, and how they write.
+// Everything here exists to make generation grounded in a specific business.
+// ===========================================================================
+
+enum WorkspaceStatus {
+  ACTIVE
+  /// Post-refund grace. Readable and exportable, generation disabled. The
+  /// customer got their money back; they should not also lose their work.
+  READ_ONLY
+  /// Ownership moved to another account via licence transfer.
+  ARCHIVED
+  /// Grace period elapsed. Eligible for permanent deletion.
+  PENDING_DELETE
+}
+
+model Workspace {
+  id      String          @id @default(cuid())
+  ownerId String
+  name    String
+  status  WorkspaceStatus @default(ACTIVE)
+
+  // ---- Business profile: the grounding context -----------------------------
+  // Assembled into the model's system prompt in a fixed order so the prefix
+  // stays stable and cacheable. Volatile input must come after it.
+  services      Json    @default("[]") // [{ name, description, rateCents, unit }]
+  whatWeDo      String? @db.Text
+  positioning   String? @db.Text
+  toneNotes     String? @db.Text
+  boilerplate   Json    @default("{}") // { paymentTerms, scopeChanges, cancellation }
+  brandAssetKey String?
+
+  /// Derived from recent approved documents and cached, rather than recomputed
+  /// on every generation. Refreshed on demand.
+  toneProfile   String?   @db.Text
+  toneProfileAt DateTime?
+
+  // ---- Attribution ---------------------------------------------------------
+  // Captured at signup and persisted server-side, because hosted checkout
+  // redirects routinely drop client state. Null is the organic case and is
+  // still reported — without it there is a numerator and no denominator, and
+  // cost per acquired customer becomes uncomputable.
+  refCode           String?
+  refCodeCapturedAt DateTime?
+
+  // ---- Lifecycle -----------------------------------------------------------
+  readOnlyUntil DateTime? // set on refund; export stays available until then
+  deleteAfter   DateTime? // retention boundary for permanent deletion
+
+  owner        User          @relation("UserWorkspaces", fields: [ownerId], references: [id], onDelete: Cascade)
+  documents    Document[]
+  entitlement  Entitlement?
+  usageEvents  UsageEvent[]
+  orders       Order[]
+  reservations Reservation[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([ownerId])
+  @@index([refCode])
+  @@index([status, deleteAfter]) // drives the retention sweep
+  @@map("workspaces")
+}
+
+// ===========================================================================
+// Documents
+// ===========================================================================
+
+enum DocumentType {
+  PROPOSAL
+  SOP
+  PROJECT_PLAN
+  MEETING_SUMMARY
+  BUSINESS_EMAIL
+  OTHER
+}
+
+enum DocStatus {
+  DRAFT
+  /// User-marked. Only approved documents feed tone extraction, so the model
+  /// learns from work the customer stood behind rather than abandoned drafts.
+  APPROVED
+  ARCHIVED
+}
+
+model Document {
+  id          String       @id @default(cuid())
+  workspaceId String
+  type        DocumentType
+  title       String
+  status      DocStatus    @default(DRAFT)
+
+  content String @db.Text // markdown
+
+  /// The single most common data-loss event in this product class is
+  /// regenerate-silently-overwrote-my-edits. Full version history was deferred;
+  /// one column closes the acute case for a fraction of the cost.
+  previousContent String?   @db.Text
+  previousSavedAt DateTime?
+
+  /// Set when generation was interrupted (client disconnect, provider failure
+  /// after the first token). The partial is kept and offered back with a retry
+  /// rather than discarded — the customer watched it appear.
+  isPartial Boolean @default(false)
+
+  /// Soft delete. Restorable until purgeAfter, then permanently removed.
+  deletedAt  DateTime?
+  purgeAfter DateTime?
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  /// Library listing: one workspace, newest first, excluding deleted.
+  @@index([workspaceId, deletedAt, updatedAt])
+  /// Tone extraction: approved documents of a given type.
+  @@index([workspaceId, type, status])
+  /// Retention sweep.
+  @@index([deletedAt, purgeAfter])
+  @@map("documents")
+}
+
+// ===========================================================================
+// Entitlement — who may generate, and how much
+//
+// One row per workspace. A trial and a paid licence are the SAME machinery in
+// different states, not two systems: a separate trial framework would mean two
+// places to get metering wrong.
+// ===========================================================================
+
+enum EntitlementKind {
+  TRIAL
+  LIFETIME
+  /// Unused at launch. Present so a recurring tier is a state, not a rewrite.
+  SUBSCRIPTION
+}
+
+enum EntitlementStatus {
+  TRIALING
+  ACTIVE
+  /// Refunded or charged back. Generation off, workspace readable until the
+  /// grace period ends.
+  REVOKED
+  /// Trial ran out of days or allowance without converting.
+  EXPIRED
+}
+
+model Entitlement {
+  id          String            @id @default(cuid())
+  workspaceId String            @unique
+  kind        EntitlementKind   @default(TRIAL)
+  status      EntitlementStatus @default(TRIALING)
+
+  // ---- Licence -------------------------------------------------------------
+  // Both null during a trial: nothing was bought, so there is nothing to key on.
+  // Set at purchase. Entitlement is never inferred by matching the checkout
+  // email to the account email — buyers routinely pay with a personal address
+  // and sign in with a work one.
+  licenseKey    String?   @unique
+  purchaseEmail String?
+  redeemedAt    DateTime?
+
+  // ---- Trial ---------------------------------------------------------------
+  trialEndsAt DateTime?
+
+  // ---- Metering, in micros (millionths of a dollar) ------------------------
+  // Budget is the ceiling, not a document count: model routing varies cost ~3x,
+  // so a document cap does not bound spend. Documents are the UI abstraction.
+  //
+  //   Trial:    5 documents ≈ 85,000 micros
+  //   Lifetime: 750,000 micros/month ($0.75)
+  periodStart         DateTime @default(now())
+  periodEnd           DateTime
+  periodBudgetMicros  Int
+  periodCostMicros    Int      @default(0)
+  periodDocsGenerated Int      @default(0)
+
+  /// Purchased headroom. Consumed only after the period budget is exhausted,
+  /// and it does NOT reset with the period.
+  topUpBudgetMicros Int @default(0)
+
+  /// Never reset. The number that answers "is this customer profitable".
+  lifetimeCostMicros Int @default(0)
+
+  revokedReason String?
+  revokedAt     DateTime?
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status, trialEndsAt]) // trial expiry sweep
+  @@map("entitlements")
+}
+
+// ===========================================================================
+// Reservation — how the ceiling is actually enforced
+//
+// On serverless every request may land on a different instance, so an in-memory
+// concurrency counter enforces nothing. And because token counts only exist
+// AFTER generation, a naive check-then-generate-then-write leaves a window that
+// several requests can pass through having paid for none of it.
+//
+// So: reserve first. Acquiring a slot deletes this workspace's expired rows,
+// then inserts a new one only if active reservations plus committed spend stay
+// under budget and under the concurrency limit. Expiry is lazy, evaluated on
+// acquire — a crashed instance must not lock a paying customer out until some
+// nightly job notices.
+//
+//   acquire ──▶ [delete expired] ──▶ [check budget + concurrency] ──▶ insert
+//                                             │
+//                                          reject → QuotaExceededError
+//   finally ──▶ true up actual cost, release row  (runs inside after() so a
+//                                                  client disconnect on Vercel
+//                                                  still settles the books)
+// ===========================================================================
+
+model Reservation {
+  id          String @id @default(cuid())
+  workspaceId String
+
+  /// Sized from the model that will actually be called at max_tokens, not from
+  /// an expected value. Reserving a cheap-model estimate for an expensive call
+  /// under-reserves and makes the ceiling advisory again.
+  estimateMicros Int
+
+  /// Lazy expiry boundary. Short, because it only has to cover one generation.
+  expiresAt DateTime
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([workspaceId, expiresAt])
+  @@map("reservations")
+}
+
+// ===========================================================================
+// UsageEvent — the cost ledger
+//
+// Written for every billable call on every path: success, failure, and
+// interruption. A missing row is a silent revenue leak that cannot be
+// reconstructed, because the token counts are gone the moment the request ends.
+// ===========================================================================
+
+enum MeteredEvent {
+  DOCUMENT_GENERATION
+  SECTION_REWRITE
+  /// System-initiated and still charged to the ceiling. They cost real money,
+  /// and anything excluded from the meter leaks around the mechanism that
+  /// exists to bound cost.
+  TONE_EXTRACTION
+  /// Provider 5xx or timeout. Recorded because Anthropic still bills the input
+  /// tokens, never charged to the customer. Counts against the GLOBAL budget:
+  /// under provider degradation, "capped at $0.75/month" is otherwise false.
+  UNMETERED_RETRY
+}
+
+model UsageEvent {
+  id          String  @id @default(cuid())
+  workspaceId String
+  documentId  String?
+
+  vendor       String // "anthropic"
+  model        String
+  inputTokens  Int
+  cachedTokens Int    @default(0)
+  outputTokens Int
+
+  /// Computed at write time from real token counts. Never derived later —
+  /// prices change and history must stay truthful.
+  costMicros Int
+
+  meteredAs MeteredEvent
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([workspaceId, createdAt])
+  @@index([createdAt]) // global daily spend ceiling
+  @@map("usage_events")
+}
+
+// ===========================================================================
+// Orders and webhooks
+// ===========================================================================
+
+enum OrderStatus {
+  PAID
+  REFUNDED
+  CHARGED_BACK
+}
+
+model Order {
+  id          String @id @default(cuid())
+  workspaceId String
+
+  /// Stripe's event/order id. Unique so a replayed webhook cannot create a
+  /// second order for the same payment.
+  providerEventId String      @unique
+  status          OrderStatus @default(PAID)
+
+  amountCents Int
+  /// ISO 4217. Without it, cross-currency revenue cannot be aggregated and
+  /// every report silently assumes USD.
+  currency    String
+
+  purchasedAt     DateTime  @default(now())
+  refundedAt      DateTime?
+  /// Transfers are blocked until this passes. A buyer could otherwise sell the
+  /// licence, transfer it, then refund the original charge — revocation lands
+  /// on the innocent transferee and the chargeback lands on you.
+  refundableUntil DateTime
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId])
+  @@map("orders")
+}
+
+model ProcessedWebhook {
+  /// Which system sent it. Composite key because a Stripe event id and an
+  /// attribution event id can collide, and a collision silently drops a real
+  /// event.
+  source  String
+  eventId String
+
+  processedAt DateTime @default(now())
+
+  @@id([source, eventId])
+  @@map("processed_webhooks")
+}
+
+// ===========================================================================
+// Licence transfer / account recovery
+//
+// A lifetime licence outlives the Google account it was bought with. Someone
+// buys through a client's Workspace account, the engagement ends, and their
+// permanent access is stranded. A subscription self-heals; this does not.
+//
+// The token is consumed by POST, never by GET. Corporate mail security
+// (Outlook Safe Links, Proofpoint) issues a GET on every URL in inbound mail,
+// so a GET-consumed single-use token is burned by a scanner before the human
+// ever clicks — and the target market is exactly the Microsoft 365 population
+// where that fires.
+// ===========================================================================
+
+model TransferToken {
+  id          String @id @default(cuid())
+  /// sha256 of the token. The plaintext exists only in the email; a database
+  /// leak must not hand over transferable licences.
+  tokenHash   String @unique
+  workspaceId String
+
+  /// Proves control of the purchase email rather than mere knowledge of a
+  /// licence key.
+  purchaseEmail String
+
+  expiresAt DateTime
+  /// Set by the POST that consumes it, via a conditional update that only
+  /// matches while this is null.
+  usedAt    DateTime?
+
+  createdAt DateTime @default(now())
+
+  @@index([workspaceId])
+  @@index([expiresAt])
+  @@map("transfer_tokens")
+}
