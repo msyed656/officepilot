@@ -11,14 +11,10 @@ export default defineConfig({
     environment: "node",
     include: ["test/**/*.test.ts"],
     /**
-     * lib/prisma.ts constructs its client at module scope, so anything that
-     * transitively imports it needs DATABASE_URL present at import time — even
-     * a test that never touches the database. Loading .env here keeps that
-     * detail out of every test file.
-     *
-     * The client is constructed, not connected: no query runs unless a test
-     * makes one, so pure-logic tests still need no live Postgres.
+     * See test/setup-env.ts. Loads .env.local ahead of .env, matching Next.js
+     * and prisma.config.ts, and supplies a placeholder DATABASE_URL so
+     * pure-logic tests run before any account exists.
      */
-    setupFiles: ["dotenv/config"],
+    setupFiles: ["./test/setup-env.ts"],
   },
 });
