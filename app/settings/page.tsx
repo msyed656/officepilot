@@ -95,8 +95,13 @@ export default async function SettingsPage() {
 
       {readOnly ? (
         <div className="mb-8 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
-          This workspace is read-only. You can still view and export your
-          documents, but the profile cannot be edited.
+          <p className="font-medium">This workspace is read-only.</p>
+          <p className="mt-1">
+            You can still view and export everything.
+            {workspace.readOnlyUntil
+              ? ` It will be permanently deleted on ${workspace.readOnlyUntil.toLocaleDateString()}, so download your work before then.`
+              : null}
+          </p>
         </div>
       ) : (
         <ProfileForm
@@ -105,6 +110,27 @@ export default async function SettingsPage() {
           submitLabel="Save changes"
         />
       )}
+
+      {/* Export stays available on a read-only workspace on purpose. After a
+          refund the grace period exists precisely so someone can take their
+          work, and hiding the button there would break the promise that makes
+          a refund feel fair rather than punitive. */}
+      <section className="mt-16 border-t border-neutral-200 pt-10 dark:border-neutral-800">
+        <h2 className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
+          Your data
+        </h2>
+        <p className="mt-1 text-sm text-neutral-600 dark:text-neutral-400">
+          Download every document as Markdown, plus your business profile.
+          Nothing in the archive needs OfficePilot to read it.
+        </p>
+        <a
+          href="/api/export"
+          download
+          className="mt-4 inline-block rounded-lg border border-neutral-300 px-4 py-2 text-sm font-medium text-neutral-900 transition hover:bg-neutral-50 dark:border-neutral-700 dark:text-neutral-100 dark:hover:bg-neutral-900"
+        >
+          Export everything
+        </a>
+      </section>
     </main>
   );
 }
