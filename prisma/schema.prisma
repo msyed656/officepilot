@@ -152,11 +152,12 @@ model Workspace {
   deleteAfter   DateTime? // retention boundary for permanent deletion
 
   owner        User          @relation("UserWorkspaces", fields: [ownerId], references: [id], onDelete: Cascade)
-  documents    Document[]
-  entitlement  Entitlement?
-  usageEvents  UsageEvent[]
-  orders       Order[]
-  reservations Reservation[]
+  documents      Document[]
+  entitlement    Entitlement?
+  usageEvents    UsageEvent[]
+  orders         Order[]
+  reservations   Reservation[]
+  transferTokens TransferToken[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -472,6 +473,8 @@ model TransferToken {
   /// Set by the POST that consumes it, via a conditional update that only
   /// matches while this is null.
   usedAt    DateTime?
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 
   createdAt DateTime @default(now())
 
