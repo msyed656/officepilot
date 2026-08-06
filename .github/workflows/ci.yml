@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# A newer push makes an in-flight run irrelevant.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      # Placeholders. lib/env.ts validates on boot and `next build` evaluates
+      # module scope, so the build needs these present — but CI never talks to a
+      # real service. Anything genuinely secret stays out of this file.
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/officepilot
+      AUTH_SECRET: ci-placeholder-secret-at-least-32-characters-long
+      AUTH_GOOGLE_ID: ci-placeholder
+      AUTH_GOOGLE_SECRET: ci-placeholder
+      ANTHROPIC_API_KEY: ci-placeholder
+      STRIPE_SECRET_KEY: ci-placeholder
+      STRIPE_WEBHOOK_SECRET: ci-placeholder
+      STRIPE_PRICE_ID_LIFETIME: ci-placeholder
+      NEXT_PUBLIC_APP_URL: http://localhost:3000
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      # Schema errors are cheap here and expensive after a migration has run.
+      - name: Validate schema
+        run: npx prisma validate
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm run test
+
+      - name: Build
+        run: npm run build
+
+  # Fails the build on a known-vulnerable dependency. Separate job so a new
+  # advisory does not block a hotfix that has nothing to do with it.
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm audit --audit-level=high

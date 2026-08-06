@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
 
+import { UpgradeButton } from "@/components/upgrade-button";
 import { auth } from "@/lib/auth";
 import { getWorkspaceForUser, profileCompleteness, type ProfileInput } from "@/services/workspace";
 
@@ -84,6 +85,23 @@ export default async function DocumentsPage() {
             <>Your licence is no longer active.</>
           )}
         </p>
+      ) : null}
+
+      {/* Shown while trialling, not only once the trial has run out. Someone
+          deciding whether this is worth $50 should be able to act on that the
+          moment they decide, not the moment we stop them. */}
+      {ent && ent.status !== "ACTIVE" ? (
+        <div className="mt-8">
+          <UpgradeButton
+            context={
+              ent.status === "TRIALING"
+                ? remainingDocs === 0
+                  ? "quota"
+                  : "trial"
+                : "expired"
+            }
+          />
+        </div>
       ) : null}
 
       {completeness < 70 ? (

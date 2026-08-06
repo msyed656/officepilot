@@ -56,7 +56,17 @@ async function run(name: string, fn: () => Promise<number>): Promise<JobResult> 
   }
 }
 
-export async function POST(req: Request): Promise<Response> {
+/**
+ * Vercel Cron invokes scheduled routes with GET and sends
+ * `Authorization: Bearer $CRON_SECRET` when that variable is set on the
+ * project. POST is accepted too so the job can be triggered by hand without
+ * pretending to be the scheduler.
+ *
+ * There is deliberately no unauthenticated variant. This route deletes customer
+ * data; an open endpoint that does that is not worth the convenience of a
+ * liveness probe.
+ */
+async function runMaintenance(req: Request): Promise<Response> {
   const env = serverEnv();
 
   // Without a configured secret this route would be an unauthenticated
@@ -161,13 +171,5 @@ export async function POST(req: Request): Promise<Response> {
   });
 }
 
-/**
- * Liveness probe.
- *
- * Deliberately unauthenticated and free of data. Its only job is to answer
- * "is this route reachable" — if the scheduler silently stops, trials never
- * expire, refunded workspaces are never deleted, and nothing errors anywhere.
- */
-export async function GET(): Promise<Response> {
-  return Response.json({ route: "cron/daily", ok: true });
-}
+export const GET = runMaintenance;
+export const POST = runMaintenance;
