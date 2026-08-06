@@ -403,10 +403,14 @@ model Order {
   id          String @id @default(cuid())
   workspaceId String
 
-  /// Stripe's event/order id. Unique so a replayed webhook cannot create a
-  /// second order for the same payment.
-  providerEventId String      @unique
-  status          OrderStatus @default(PAID)
+  /// Stripe PaymentIntent id. The stable business key for this purchase, unique
+  /// so a replayed webhook cannot create a second order for the same payment.
+  ///
+  /// Deliberately NOT the Stripe event id: a refund arrives as a different
+  /// event, and the handler has to find the original order to revoke against.
+  /// Event-level idempotency is ProcessedWebhook's job, not this column's.
+  providerPaymentId String      @unique
+  status            OrderStatus @default(PAID)
 
   amountCents Int
   /// ISO 4217. Without it, cross-currency revenue cannot be aggregated and
