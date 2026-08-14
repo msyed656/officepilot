@@ -7,8 +7,13 @@ business emails, grounded in the customer's own business profile.
 **Sold as a $50 one-time lifetime licence**, with a 7-day metered free trial (no
 card) and a 30-day money-back guarantee.
 
-**Current state: scaffold only.** Schema, auth, env, and errors exist. No
-features are implemented.
+**Current state: everything except generation.** Billing, licensing, recovery,
+workspace, documents, export, and the daily maintenance job all ship. `tsc` is
+clean and 76 tests pass.
+
+`services/generation/` holds only `reservation.ts` — the cost ceiling and
+concurrency enforcement. There is no `generate()`, no Anthropic call, no compose
+UI. That is Lane D, and it is deliberately blocked on the gate below.
 
 ## The thesis, and the gate on it
 
@@ -21,6 +26,12 @@ must beat ungrounded Sonnet on at least 7 of 10 blind real briefs. The harness
 lives at `../officepilot-o3/`. If it fails, the answer is to enrich the profile,
 restore lightweight retrieval, narrow the document type, or reprice — not to
 build harder.
+
+**The gate has not been run.** `profile.json` still has 9 `REPLACE ME` and
+`briefs.json` 10; there is no `output/`. It needs a real business profile, ten
+real briefs, and blind human scoring — an agent cannot supply any of the three
+without destroying what the experiment measures. This is the one thing standing
+between the repo and its last lane.
 
 ## Stack
 
@@ -103,9 +114,19 @@ token before the human clicks.
 
 ## Layout
 
+Routes are thin: they authenticate, validate, and delegate. The business rules
+live in `services/`, which is where the tests point.
+
 ```
 app/
-  api/auth/[...nextauth]/   # Auth.js handler (Node runtime)
+  actions/        # server actions: checkout, recovery, workspace
+  api/
+    auth/[...nextauth]/   # Auth.js handler (Node runtime)
+    webhooks/stripe/      # grants on payment_intent.succeeded, raw body
+    cron/daily/           # GET + Bearer CRON_SECRET — Vercel Cron's shape
+    export/               # workspace download
+  onboarding/ settings/ documents/ recover/ sign-in/
+components/       # profile-form, recover-form, upgrade-button
 lib/
   env.ts          # validated config, lazy server parse
   auth.ts         # full Auth.js config (Node)
@@ -113,6 +134,15 @@ lib/
   prisma.ts       # client singleton, Prisma 7 driver adapter
   errors.ts       # typed business errors carrying UI recovery info
   logger.ts
+services/
+  billing/stripe.ts           # checkout, grant, refund, chargeback
+  generation/reservation.ts   # cost ceiling + concurrency; reserve, then settle
+  recovery/       # licence recovery and transfer
+  workspace/      # onboarding and business profile
+  documents/      # soft delete, restore, safe overwrite
+  export/         # zip + PDF
+  notifications/
+test/             # vitest, 76 tests
 prisma/schema.prisma
 middleware.ts     # webhook exclusion lives here
 ```
